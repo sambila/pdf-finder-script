@@ -47,6 +47,31 @@ log_info() {
     echo -e "${BLUE}[INFO]${NC} $1" >&2
 }
 
+# Progress bar function
+show_progress() {
+    [[ "$QUIET" == "true" ]] && return
+
+    local current=$1
+    local total=$2
+    local percent=$((current * 100 / total))
+    local width=50
+    local completed_width=$((width * percent / 100))
+    local remaining_width=$((width - completed_width))
+
+    # Create the bar
+    local bar=""
+    for ((i=0; i<completed_width; i++)); do bar+="="; done
+    for ((i=0; i<remaining_width; i++)); do bar+=" "; done
+
+    # Print the bar
+    printf "\r${BLUE}[INFO]${NC} Processing: [%s] %d/%d (%d%%)" "$bar" "$current" "$total" "$percent"
+
+    # Print newline when done
+    if [[ $current -eq $total ]]; then
+        echo ""
+    fi
+}
+
 log_warn() {
     echo -e "${YELLOW}[WARN]${NC} $1" >&2
 }
@@ -96,7 +121,7 @@ show_version() {
     echo "$SCRIPT_NAME version $SCRIPT_VERSION"
 }
 
-# Size formatting function - completely rewritten to avoid printf/bc issues
+# Size formatting function
 format_size() {
     local size=$1
     
@@ -111,39 +136,27 @@ format_size() {
         numfmt --to=iec-i --suffix=B "$size" 2>/dev/null && return 0
     fi
     
-    # Pure bash implementation - no external tools
-    if (( size < 1024 )); then
-        echo "${size}B"
-    elif (( size < 1048576 )); then
-        # KB calculation
-        local kb=$((size / 1024))
-        local remainder=$((size - kb * 1024))
+    # Pure bash implementation
+    local units=("B" "KB" "MB" "GB" "TB" "PB")
+    local unit_index=0
+    local remainder=0
+
+    # Loop to find the correct unit and integer part
+    while (( size >= 1024 && unit_index < ${#units[@]} - 1 )); do
+        remainder=$((size % 1024))
+        size=$((size / 1024))
+        ((unit_index++))
+    done
+
+    if [[ $unit_index -gt 0 ]]; then
         local decimal=$((remainder * 10 / 1024))
-        if (( decimal > 0 )); then
-            echo "${kb}.${decimal}KB"
+        if [[ $decimal -gt 0 ]]; then
+            echo "${size}.${decimal}${units[$unit_index]}"
         else
-            echo "${kb}KB"
-        fi
-    elif (( size < 1073741824 )); then
-        # MB calculation
-        local mb=$((size / 1048576))
-        local remainder=$((size - mb * 1048576))
-        local decimal=$((remainder * 10 / 1048576))
-        if (( decimal > 0 )); then
-            echo "${mb}.${decimal}MB"
-        else
-            echo "${mb}MB"
+            echo "${size}${units[$unit_index]}"
         fi
     else
-        # GB calculation
-        local gb=$((size / 1073741824))
-        local remainder=$((size - gb * 1073741824))
-        local decimal=$((remainder * 10 / 1073741824))
-        if (( decimal > 0 )); then
-            echo "${gb}.${decimal}GB"
-        else
-            echo "${gb}GB"
-        fi
+        echo "${size}${units[$unit_index]}"
     fi
 }
 
@@ -237,24 +250,136 @@ parse_args() {
     return 0
 }
 
+# Search for PDF files and process them
+search_and_process_files() {
+    local temp_file="$1"
+    local total_found=0
+    local processed_count=0
+
+    log_info "Searching for PDF files..."
+
+    # Find PDF files
+    local find_result=0
+    find . -type f -iname "*.pdf" -print0 > "$TEMP_DIR/filelist.tmp" 2>/dev/null || find_result=$?
+
+    if [[ $find_result -ne 0 && $find_result -ne 1 ]]; then
+        log_error "Failed to search for PDF files (find returned $find_result)"
+        return 1
+    fi
+
+    if [[ ! -s "$TEMP_DIR/filelist.tmp" ]]; then
+        log_warn "No PDF files found."
+        return 0
+    fi
+
+    total_found=$(grep -c . "$TEMP_DIR/filelist.tmp" 2>/dev/null || echo "0")
+    log_info "Found $total_found PDF files. Processing with MD5 checksums..."
+
+    # Process files
+    while IFS= read -r -d '' file; do
+        [[ ! -f "$file" ]] && continue
+        ((processed_count++))
+
+        show_progress "$processed_count" "$total_found"
+
+        if [[ -r "$file" ]]; then
+            local size
+            size=$(stat -c%s "$file" 2>/dev/null || stat -f%z "$file" 2>/dev/null || echo "0")
+            
+            local clean_path="${file#./}"
+            local formatted_size
+            formatted_size=$(format_size "$size")
+            local md5_hash
+            md5_hash=$(calculate_md5 "$file")
+            
+            printf '%s|%s|%s|%s\n' "$clean_path" "$size" "$formatted_size" "$md5_hash" >> "$temp_file"
+        else
+            log_warn "Cannot read file: $file"
+        fi
+    done < "$TEMP_DIR/filelist.tmp"
+
+    return 0
+}
+
+# Generate the final report
+generate_report() {
+    local temp_file="$1"
+    local total_files
+    local total_size
+    local duplicates_file="$TEMP_DIR/duplicates.tmp"
+
+    # Header for the file list
+    echo "PDF File Details" >> "$OUTPUT_FILE"
+    echo "----------------" >> "$OUTPUT_FILE"
+
+    # Sort by size and create main report body
+    sort -t'|' -k2,2nr "$temp_file" | while IFS='|' read -r filepath size formatted_size md5_hash; do
+        {
+            echo "  File: $filepath"
+            echo "  Size: $formatted_size"
+            echo "  MD5:  $md5_hash"
+            echo ""
+        } >> "$OUTPUT_FILE"
+    done
+
+    total_files=$(wc -l < "$temp_file")
+    total_size=$(awk -F'|' '{sum += $2} END {print sum+0}' "$temp_file")
+
+    # Find duplicates
+    awk -F'|' 'NF==4 && $4 != "N/A" {count[$4]++; files[$4]=files[$4] $1 "\n"} END {for (md5 in count) if (count[md5]>1) print md5 "\n" files[md5]}' "$temp_file" > "$duplicates_file"
+
+    # Add summary
+    {
+        echo "Summary"
+        echo "-------"
+        echo "  Total PDF files: $total_files"
+        echo "  Total size:      $(format_size "$total_size")"
+
+        if (( total_files > 0 )); then
+            echo "  Average size:    $(format_size "$((total_size / total_files))")"
+        fi
+        echo ""
+    } >> "$OUTPUT_FILE"
+
+    # Add duplicate information if any found
+    if [[ -s "$duplicates_file" ]]; then
+        {
+            echo "Duplicate Files Detected"
+            echo "------------------------"
+            while read -r md5 && read -r -d '' file_list; do
+                echo "  MD5: $md5"
+                echo -n "$file_list" | sed 's/^/    - /'
+                echo ""
+            done < "$duplicates_file"
+        } >> "$OUTPUT_FILE"
+    fi
+
+    {
+        echo ""
+        echo "Search completed: $(date -Iseconds 2>/dev/null || date)"
+    } >> "$OUTPUT_FILE"
+
+    # Log summary info to console
+    log_success "Report generated successfully!"
+    log_info "Found $total_files PDF files ($(format_size "$total_size"))"
+
+    if [[ -s "$duplicates_file" ]]; then
+        log_warn "Found duplicate files with the same MD5 checksum. See report for details."
+    fi
+}
+
 # Main function
 main() {
-    local temp_file="$TEMP_DIR/pdf_list.tmp"
-    local total_files=0
-    local total_size=0
     local start_time
-    local processed_count=0
-    
     start_time=$(date +%s)
-    
-    # Validate output file
+
     if ! validate_output_file "$OUTPUT_FILE"; then
         return 1
     fi
-    
+
     log_info "Starting PDF search from: $(pwd)"
     log_info "Output file: $OUTPUT_FILE"
-    
+
     # Create report header
     cat > "$OUTPUT_FILE" << EOF
 PDF FILES REPORT
@@ -265,22 +390,13 @@ System: $(uname -s) $(uname -r 2>/dev/null || echo "")
 Script version: $SCRIPT_VERSION
 
 EOF
-    
-    log_info "Searching for PDF files..."
-    
-    # Find PDF files - use explicit error handling instead of relying on set -e
-    local find_result=0
-    find . -type f \( -iname "*.pdf" \) -print0 > "$TEMP_DIR/filelist.tmp" 2>/dev/null || find_result=$?
-    
-    # Only treat it as an error if find actually failed (not just found no files)
-    if [[ $find_result -ne 0 ]] && [[ $find_result -ne 1 ]]; then
-        log_error "Failed to search for PDF files (find returned $find_result)"
+
+    local temp_file="$TEMP_DIR/pdf_list.tmp"
+    if ! search_and_process_files "$temp_file"; then
         return 1
     fi
-    
-    # Check if the file list is empty
-    if [[ ! -s "$TEMP_DIR/filelist.tmp" ]]; then
-        log_warn "No PDF files found in current directory tree"
+
+    if [[ ! -s "$temp_file" ]]; then
         cat >> "$OUTPUT_FILE" << EOF
 
 No PDF files found.
@@ -295,131 +411,12 @@ EOF
         log_info "Search completed - no PDFs found"
         return 0
     fi
-    
-    # Count total files for progress indication
-    local total_found
-    total_found=$(grep -c . "$TEMP_DIR/filelist.tmp" 2>/dev/null || echo "0")
-    log_info "Found $total_found PDF files. Processing with MD5 checksums..."
-    
-    # Process the files
-    while IFS= read -r -d '' file; do
-        # Skip if file doesn't exist (race condition protection)
-        [[ ! -f "$file" ]] && continue
-        
-        # Increment processed count
-        ((processed_count++))
-        
-        # Show progress for larger numbers of files
-        if [[ "$QUIET" == "false" ]] && (( total_found > 10 )) && (( processed_count % 10 == 0 )); then
-            log_info "Processing file $processed_count of $total_found..."
-        fi
-        
-        # Get file size safely
-        if [[ -r "$file" ]]; then
-            local size
-            # Try different stat commands for cross-platform compatibility
-            if command -v stat >/dev/null 2>&1; then
-                # Linux
-                size=$(stat -c%s "$file" 2>/dev/null) || \
-                # macOS
-                size=$(stat -f%z "$file" 2>/dev/null) || \
-                size="0"
-            else
-                size="0"
-            fi
-            
-            # Clean path (remove leading ./)
-            local clean_path="${file#./}"
-            
-            # Format size
-            local formatted_size
-            formatted_size=$(format_size "$size")
-            
-            # Calculate MD5 checksum
-            local md5_hash
-            md5_hash=$(calculate_md5 "$file")
-            
-            # Write to temp file with proper escaping
-            printf '%s|%s|%s|%s\n' "$clean_path" "$size" "$formatted_size" "$md5_hash" >> "$temp_file"
-        else
-            log_warn "Cannot read file: $file"
-        fi
-    done < "$TEMP_DIR/filelist.tmp"
-    
-    # Check if any valid PDFs were processed
-    if [[ ! -s "$temp_file" ]]; then
-        log_warn "No readable PDF files found"
-        cat >> "$OUTPUT_FILE" << EOF
 
-No readable PDF files found.
+    generate_report "$temp_file"
 
-SUMMARY
-=======
-Total PDF files: 0
-Total size: 0B
-Search completed: $(date -Iseconds 2>/dev/null || date)
-Processing time: $(($(date +%s) - start_time)) seconds
-EOF
-        log_info "Search completed - no readable PDFs found"
-        return 0
-    fi
-    
-    # Sort by size (descending) and generate report
-    sort -t'|' -k2,2nr "$temp_file" | while IFS='|' read -r filepath size formatted_size md5_hash; do
-        printf "File: %s\nSize: %s\nMD5: %s\n---\n" "$filepath" "$formatted_size" "$md5_hash" >> "$OUTPUT_FILE"
-    done
-    
-    # Calculate statistics
-    total_files=$(wc -l < "$temp_file")
-    total_size=$(awk -F'|' '{sum += $2} END {print sum+0}' "$temp_file")
-    
-    # Find duplicate files by MD5
-    local duplicates_file="$TEMP_DIR/duplicates.tmp"
-    awk -F'|' '{print $4 "|" $1}' "$temp_file" | sort | uniq -d -f0 > "$duplicates_file" 2>/dev/null || true
-    
-    # Add summary
-    {
-        echo ""
-        echo "SUMMARY"
-        echo "======="
-        echo "Total PDF files: $total_files"
-        echo "Total size: $(format_size "$total_size")"
-        
-        if (( total_files > 0 )); then
-            echo "Average size: $(format_size "$((total_size / total_files))")"
-        fi
-        
-        # Add duplicate information if any found
-        if [[ -s "$duplicates_file" ]]; then
-            local duplicate_count
-            duplicate_count=$(wc -l < "$duplicates_file")
-            echo ""
-            echo "DUPLICATES DETECTED"
-            echo "==================="
-            echo "Files with identical MD5 checksums: $duplicate_count"
-            echo ""
-            while IFS='|' read -r md5_hash filepath; do
-                echo "MD5: $md5_hash"
-                echo "File: $filepath"
-                echo "---"
-            done < "$duplicates_file"
-        fi
-        
-        echo ""
-        echo "Search completed: $(date -Iseconds 2>/dev/null || date)"
-        echo "Processing time: $(($(date +%s) - start_time)) seconds"
-    } >> "$OUTPUT_FILE"
-    
-    log_success "Report generated successfully!"
-    log_info "Found $total_files PDF files ($(format_size "$total_size"))"
-    
-    # Show duplicate information
-    if [[ -s "$duplicates_file" ]]; then
-        local duplicate_count
-        duplicate_count=$(wc -l < "$duplicates_file")
-        log_warn "Found $duplicate_count potential duplicate files (same MD5)"
-    fi
-    
+    # Append processing time to the report
+    echo "Processing time: $(($(date +%s) - start_time)) seconds" >> "$OUTPUT_FILE"
+
     # Show preview unless in quiet mode
     if [[ "$QUIET" == "false" ]]; then
         echo ""
@@ -432,9 +429,10 @@ EOF
             echo "(truncated - see $OUTPUT_FILE for full report)"
         fi
     fi
-    
+
     return 0
 }
+
 
 # Script entry point
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
