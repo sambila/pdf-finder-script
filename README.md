@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Bash](https://img.shields.io/badge/Bash-4EAA25?logo=gnu-bash&logoColor=white)](https://www.gnu.org/software/bash/)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-blue)](https://github.com/sambila/pdf-finder-script)
-[![Version](https://img.shields.io/badge/Version-1.1.0-green)](https://github.com/sambila/pdf-finder-script/releases)
+[![Version](https://img.shields.io/badge/Version-1.2.0-green)](https://github.com/sambila/pdf-finder-script/releases)
 
 A robust, cross-platform bash script that recursively finds all PDF files from the current directory and generates comprehensive reports with file names, sizes, and statistics.
 
